@@ -178,10 +178,16 @@ const workspace = hasKnowledge ? mkdtempSync(join(tmpdir(), 'zn-loop-smoke-')) :
 const domainDir = workspace === undefined ? undefined : join(workspace, 'knowledge', 'domains', 'list-page')
 const projectDir = domainDir === undefined ? undefined : join(domainDir, 'projects', 'list-page-demo')
 
-// 示例域拷一份出来用：走线会往域目录里写东西，不能动知识库仓库本身
+// 示例域拷一份出来用：走线会往域目录里写东西，不能动知识库仓库本身。
+// projects/ 不拷：业务项目由下面的 makeProject 从零造一个极简版，
+// 知识库里要是已经挂了真演示项目（setup-demo.sh 拉的），它的测试夹具会和极简版打架。
 if (workspace !== undefined) {
+  const projectsDir = join(KNOWLEDGE, 'domains', 'list-page', 'projects')
   cpSync(join(KNOWLEDGE, 'l0'), join(workspace, 'knowledge', 'l0'), { recursive: true })
-  cpSync(join(KNOWLEDGE, 'domains', 'list-page'), domainDir, { recursive: true })
+  cpSync(join(KNOWLEDGE, 'domains', 'list-page'), domainDir, {
+    recursive: true,
+    filter: (source) => source !== projectsDir && !source.startsWith(projectsDir + '/'),
+  })
 }
 const project = projectDir === undefined ? undefined : makeProject(projectDir)
 
