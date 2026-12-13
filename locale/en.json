@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Zn Agent Loop System",
+    "description": "Runs a deterministic, file-defined delivery loop with a factory-line workbench: every step produces output and gets confirmed, human gates are decided on the board, and runs start from the workbench or the IM bot entry in a session."
+  }
+}

@@ -1,0 +1,19 @@
+# dsh-plugin-zn-agent-loop-system 的 bundle 配置层：装进 profile 后生效。
+# 行 id 是宿主派生设置命名空间时用的 id，三处（包名、这里、客户端配置键）必须一致。
+- insert:
+    - id: dsh-plugin-zn-agent-loop-system
+      name: dsh-plugin-zn-agent-loop-system
+      config:
+        # 额外的域目录（绝对路径）：本身是域，或者下一层（或 domains/ 下一层）是域。
+        # 留空也行：把域目录（或它上面的目录）设为工作区，工作台会自己认出来。
+        domainRoots: []
+        # 工作台默认显示的域（domain.json 的 name）；留空取第一个加载成功的。
+        defaultDomain: ''
+        # 拉起专家用的子代理后端。
+        subagentProvider: spawn
+        # 单道工序的默认时间预算（分钟），超过按失败处理；loop 定义里可以给单道工序另写。
+        stepTimeoutMinutes: 30
+        # 宿主重启后，上次被打断的工件要不要自动接着推进。关掉的话在工作台点「接着推进」。
+        resumeOnStartup: false
+        # 输出诊断日志。
+        logEvents: false
