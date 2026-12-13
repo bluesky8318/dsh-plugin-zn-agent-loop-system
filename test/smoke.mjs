@@ -1,4 +1,5 @@
-// 构建产物上的冒烟测试：把插件入口在假宿主里装起来，照参考插件的 smoke 写法。
+// 构建产物上的冒烟测试：把插件入口装进一个真实的 cordis 容器，宿主服务用替身顶。
+// 容器用真的，是因为"依赖怎么声明、服务怎么取、生命周期怎么挂"是宿主框架的规矩，手写的替身查不出违反规矩的地方。
 //
 // 覆盖的是构建产物 lib/index.js 的接线：路由、工具、命令的注册；域加载（建技能目录、注册专家装配）；
 // 再用同级目录下 zn-harness-knowledge 的示例域，让一件工件从上线走到完成。
@@ -15,7 +16,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { inspect } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { apply, inject, name } from '../lib/index.js'
+import { Context } from '@deepseek-ai/cordis'
+import { parse } from 'yaml'
+import { apply, Config, inject, name } from '../lib/index.js'
 
 const BASE = '/api/zn-loop'
 const KNOWLEDGE = process.env.ZN_KNOWLEDGE_ROOT ?? resolve(dirname(fileURLToPath(import.meta.url)), '../../zn-harness-knowledge')
@@ -188,7 +191,6 @@ const routes = []
 const presets = []
 const roots = []
 const activations = []
-const eventHandlers = new Set()
 
 /** 宿主替身：专家按工序交出写好的结果。专家要落盘、要跑命令的，在这里真的做。 */
 const EXPERTS = {
@@ -335,15 +337,18 @@ function measure({ runId }, phase) {
   return { phase, metric: 'repeatClickRate', value: metrics.repeatClickRate, target: 0.2, evidence_file: `specs/${runId}/evidence/${phase}/metrics.json`, method: 'npm run simulate -- --seed 42 --sessions 60 --out <留证目录>' }
 }
 
-const ctx = {
-  // Service 基类需要 ctx.reflect.provide（cordis 内部注册自省）。
-  reflect: { provide() {} },
+const root = new Context()
+
+// 宿主服务的替身
+const services = {
   agents: {
-    async create({ sessionId, meta }) {
-      roots.push(meta.cwd)
+    async create({ sessionId, meta, agentOptions }) {
+      roots.push({ cwd: meta.cwd, agentOptions })
       return { agent: { id: String(sessionId), cwd: meta.cwd }, dispose: async () => {} }
     },
   },
+  // 宿主自己新建会话时用的默认模型。插件没有把它写进 inject（可选服务），要用 ctx.get 才取得到。
+  agentDefaultModel: { currentSelection: () => ({ provider: 'smoke-provider', model: 'smoke-model' }) },
   agentPresets: {
     async register(definition) {
       // 照宿主的行为：同一个 id 注册两次会抛错
@@ -366,9 +371,7 @@ const ctx = {
         cwd: spec.cwd,
         prompt,
         runId: /运行号（也是这张单的单号）：(\S+)/.exec(prompt)?.[1],
-        emit: (event) => {
-          for (const handler of eventHandlers) handler({ id: spec.childId }, event)
-        },
+        emit: (event) => root.emit('session/event', { id: spec.childId }, event),
       }
       job.emit({ type: 'step/start', data: { step: 1 } })
       job.emit({ type: 'tool/call', data: { name: 'Read', arguments: JSON.stringify({ path: 'knowledge/INDEX.md' }) } })
@@ -400,45 +403,41 @@ const ctx = {
       return () => undefined
     },
   },
-  // 可选服务的组合点：本插件用它挂 /loop 命令。
-  inject(services, fn) {
-    if (services.includes('commands')) {
-      fn({
-        commands: {
-          register(definition) {
-            commands.push(definition)
-            return () => undefined
-          },
-        },
-      })
-    }
-  },
-  on(_event, handler) {
-    eventHandlers.add(handler)
-    return () => eventHandlers.delete(handler)
-  },
-  // cordis 语义：注册即执行回调，返回清理函数。
-  effect(fn) {
-    const cleanup = fn()
-    return typeof cleanup === 'function' ? cleanup : () => {}
+  // 可选服务：本插件用它挂 /loop 命令。
+  commands: {
+    register(definition) {
+      commands.push(definition)
+      return () => undefined
+    },
   },
 }
+for (const [service, value] of Object.entries(services)) root.provide(service, value)
 
 // 配置值以 Volatile 引用的形式出现：{ get(): value }
 const config = {
   domainRoots: { get: () => (domainDir === undefined ? [] : [domainDir]) },
   defaultDomain: { get: () => 'list-page' },
   subagentProvider: { get: () => 'smoke' },
+  modelProvider: { get: () => '' },
+  model: { get: () => '' },
   stepTimeoutMinutes: { get: () => 5 },
   resumeOnStartup: { get: () => false },
   logEvents: { get: () => false },
 }
 
 try {
-  apply(ctx, config)
+  // 照宿主装载插件的做法：声明了 inject，等服务齐了才运行 apply。装不起来就卡住，所以限时。
+  const mounted = root.plugin({ inject, apply }, config)
+  await Promise.race([mounted, new Promise((_, reject) => setTimeout(() => reject(new Error('插件没有装起来：声明的宿主服务没凑齐')), 5_000).unref())])
+  // /loop 命令是经可选组合挂上去的，比路由晚一步
+  for (let wait = 0; commands.length === 0 && wait < 400; wait += 1) await new Promise((done) => setTimeout(done, 5))
 
   // ---------- 注册 ----------
   assert.equal(name, 'dsh-plugin-zn-agent-loop-system')
+  // 配置补丁是装进 DSH 时真正生效的那份：键要和插件认的配置项一一对应，值都要过得了校验
+  const bundled = parse(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))[0].insert.find((item) => item.id === name)
+  assert.deepEqual(Object.keys(bundled.config).sort(), Object.keys(Config.dict).sort())
+  assert.doesNotThrow(() => Config(bundled.config))
   assert.deepEqual(inject, ['tools', 'subagents', 'agents', 'agentPresets', 'webServer', 'workingDirectory', 'sessions'])
   assert.deepEqual(
     routes.map((route) => route.path).sort(),
@@ -501,6 +500,8 @@ try {
     )
     for (const preset of presets) {
       assert.ok(existsSync(join(domainDir, '.loop', 'skills', preset.id.slice('zn-loop-list-page-'.length))), `${preset.id} 应有自己的技能目录`)
+      // 宿主装装配时，文件搜索那一行的抽样开关是必填的，漏了这位专家就起不来
+      assert.deepEqual(preset.plugins.find((row) => row.name === '@deepseek-ai/dsh-tool-fs-search').config, { sampleOverCapGlobResults: false })
       // 只读专家的装配里没有写文件和跑命令的工具
       const readonly = ['discoverer', 'investigator', 'verifier'].some((id) => preset.id === `zn-loop-list-page-${id}`)
       const names = preset.plugins.map((row) => row.name)
@@ -600,6 +601,11 @@ try {
       ['异常清单到候选问题', '排查出证据链', '核查三态', '接单出派活单', '方案与任务', '验收清单草稿', '改前留证', '编码', '改后验收', '沉淀收口'],
     )
     assert.equal(new Set(activations.map((item) => item.parent.id)).size, 1, '同一个域的专家共用一个父级')
+    // 根会话是带着 DSH 的默认模型建的：子代理的模型是从它身上解析出来的
+    assert.deepEqual(
+      roots.map((item) => item.agentOptions),
+      [{ provider: 'smoke-provider', model: 'smoke-model' }],
+    )
     for (const item of activations) {
       assert.equal(item.cwd, domainDir)
       assert.equal(item.delivery, 'caller')

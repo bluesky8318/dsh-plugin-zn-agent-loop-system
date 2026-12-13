@@ -9,15 +9,25 @@
  */
 import { basename } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
+// 类型引入：把用到的宿主服务声明合并到 Context 上，下面的调用点才过得了编译
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent'
+import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
+import type {} from '@deepseek-ai/dsh-commands'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-host-webserver'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import { describeRun } from './describe.ts'
 import { DomainRegistry, type DomainEntry } from './domains.ts'
 import { createResolver } from './exec/index.ts'
 import { expertPreset } from './exec/presets.ts'
 import { DshExpertRunner } from './exec/runner.ts'
 import { materializeSkills } from './exec/skills.ts'
-import { hostFacesFrom, type HostContext } from './host-faces.ts'
+import { hostFacesFrom } from './host-faces.ts'
 import { EngineError, FileRunStore, LoopEngine, loopView, nodeWorkspace, resolveInDomain } from './loop/index.ts'
 import { createRoutes, type LoopApi, type LoopRoute, type RouteRequest, type RouteResponse } from './routes.ts'
 import type { EntryId, LoopRun } from './shared/types.ts'
@@ -38,6 +48,10 @@ export interface Config {
   defaultDomain: Volatile<string>
   /** 拉起专家用的子代理后端。 */
   subagentProvider: Volatile<string>
+  /** 专家用的模型提供方；留空用 DSH 的默认模型。 */
+  modelProvider: Volatile<string>
+  /** 专家用的模型 id；留空用 DSH 的默认模型。 */
+  model: Volatile<string>
   /** 单道工序的默认时间预算（分钟）。 */
   stepTimeoutMinutes: Volatile<number>
   /** 宿主重启后，被打断的工件要不要自动接着推进。 */
@@ -53,6 +67,8 @@ export const Config: Schema<any> = Schema.object({
   domainRoots: Schema.array(Schema.string()).default([]).volatile(),
   defaultDomain: Schema.string().default('').volatile(),
   subagentProvider: Schema.string().default('spawn').volatile(),
+  modelProvider: Schema.string().default('').volatile(),
+  model: Schema.string().default('').volatile(),
   stepTimeoutMinutes: Schema.number().default(30).volatile(),
   resumeOnStartup: Schema.boolean().default(false).volatile(),
   logEvents: Schema.boolean().default(false).volatile(),
@@ -62,25 +78,6 @@ export const Config: Schema<any> = Schema.object({
 const FIRST_STOP_WAIT_MS = 60_000
 /** 大盘能打开的文件上限，超出截断。 */
 const FILE_LIMIT = 512 * 1024
-
-interface WebServerFace {
-  register(route: { kind: string; path: string; handler: (req: RouteRequest, res: RouteResponse) => void }): () => void
-}
-
-interface CommandInvocation {
-  readonly rawInput: string
-  readonly agent?: { readonly session?: unknown }
-}
-
-interface CommandFace {
-  register(definition: {
-    readonly definitionId?: string
-    readonly name: string
-    readonly description: string
-    readonly input?: { readonly hint?: string }
-    handler(invocation: CommandInvocation): Promise<{ kind: 'success' | 'error'; text: string }>
-  }): unknown
-}
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 const firstLoopOf = (entry: DomainEntry) => [...entry.bundle.loops.values()][0]
@@ -98,11 +95,18 @@ export function apply(ctx: Context, config: Config): void {
 
   // 宿主服务直读：apply 在 inject 声明的服务全部就绪后才运行，ctx 是长活上下文。
   // 不要经 ctx.inject 回调的 fiber 上下文取服务——回调结束后那个上下文不活跃。
-  const host = ctx as HostContext
-  const webServer = (ctx as Context & { webServer?: WebServerFace }).webServer
-  const cwdFace = host.workingDirectory
+  const webServer = ctx.webServer
+  const cwdFace = ctx.workingDirectory
 
-  const runner = new DshExpertRunner(hostFacesFrom(host, { provider: config.subagentProvider.get() }), { workspace: nodeWorkspace, log })
+  const runner = new DshExpertRunner(
+    hostFacesFrom(ctx, {
+      provider: config.subagentProvider.get(),
+      model: { provider: config.modelProvider.get(), model: config.model.get() },
+      // 默认模型是可选服务：用到时再取，宿主里没有就退回插件设置里的模型
+      defaultModel: () => ctx.get('agentDefaultModel')?.currentSelection(),
+    }),
+    { workspace: nodeWorkspace, log },
+  )
 
   /** 大盘的 SSE 连接：流水线上每有变化就通知一遍。 */
   const listeners = new Set<() => void>()
@@ -132,7 +136,7 @@ export function apply(ctx: Context, config: Config): void {
         }
       }
       // 宿主注册 preset 时不会因为装配失败而报错，要回头看一眼
-      for (const preset of await host.agentPresets?.list?.() ?? []) {
+      for (const preset of await ctx.agentPresets.list()) {
         if (preset.broken !== undefined && preset.id.startsWith(`zn-loop-${bundle.def.name}-`)) problems.push(`专家装配 ${preset.id} 没有装起来：${preset.broken}`)
       }
       engine.attach(bundle, new FileRunStore(bundle.runsDir))
@@ -183,8 +187,8 @@ export function apply(ctx: Context, config: Config): void {
       })),
     defaultDomain: () => registry.defaultName(),
     domainOfSession: async (sessionId) => {
-      const session = (host.sessions as { get(id: string): unknown } | undefined)?.get(sessionId)
-      return domainOfCwd(session === undefined || session === null ? undefined : cwdFace?.get(session))
+      const session = ctx.sessions.get(SessionId(sessionId))
+      return domainOfCwd(session === undefined ? undefined : cwdFace.get(session))
     },
     runs: async () => {
       const all = await Promise.all(registry.list().map((entry) => entry.store.list()))
@@ -204,7 +208,7 @@ export function apply(ctx: Context, config: Config): void {
       const file = resolveInDomain(entry.bundle.root, path)
       const text = file === undefined ? undefined : await nodeWorkspace.readFile(file)
       if (file === undefined || text === undefined) return undefined
-      return { path, name: basename(path), text: text.length > FILE_LIMIT ? text.slice(0, FILE_LIMIT) : text, truncated: text.length > FILE_LIMIT }
+      return { path, name: basename(file), text: text.length > FILE_LIMIT ? text.slice(0, FILE_LIMIT) : text, truncated: text.length > FILE_LIMIT }
     },
     reload: () => registry.reload(),
     subscribe: (listener) => {
@@ -238,17 +242,19 @@ export function apply(ctx: Context, config: Config): void {
             }
           }
           purge(webServer)
-          dispose = webServer?.register({
+          dispose = webServer.register({
             kind: 'exact',
             path: route.path,
-            handler: (req: RouteRequest, res: RouteResponse): void => {
+            handler: (req, res): void => {
               // exact 路由仍会收到其他路径和方法的请求，照参考插件做二次校验。
               if ((req.url ?? '').split('?')[0] !== route.path || req.method !== route.method) {
                 res.writeHead(404)
                 res.end()
                 return
               }
-              void route.handler(req, res).catch((error: unknown) => {
+              const request = req as unknown as RouteRequest
+              const response = res as unknown as RouteResponse
+              void route.handler(request, response).catch((error: unknown) => {
                 if (res.headersSent !== true) {
                   res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
                   res.end(JSON.stringify({ ok: false, error: messageOf(error) }))
@@ -267,7 +273,7 @@ export function apply(ctx: Context, config: Config): void {
   for (const route of createRoutes(api)) registerRoute(route)
 
   // ---------- 会话里的 IM 机器人入口 ----------
-  const cwdOf = (agent: CommandInvocation['agent']): string | undefined => (agent?.session === undefined ? undefined : cwdFace?.get(agent.session))
+  const cwdOf = (agent: Agent | undefined): string | undefined => (agent === undefined ? undefined : cwdFace.get(agent.session))
 
   /** 交付Agent现在的样子：线上那件的现状。 */
   const statusText = async (cwd: string | undefined): Promise<string> => {
@@ -313,7 +319,7 @@ export function apply(ctx: Context, config: Config): void {
         render: (_args, value) => [{ type: 'text', text: String(value.summary ?? '') }],
       },
       async execute(args, exec) {
-        return launchFromChat(cwdOf(exec.agent as CommandInvocation['agent']), args.title, '会话')
+        return launchFromChat(cwdOf(exec.agent), args.title, '会话')
       },
     }),
   )
@@ -328,7 +334,7 @@ export function apply(ctx: Context, config: Config): void {
         render: (_args, value) => [{ type: 'text', text: String(value.summary ?? '') }],
       },
       async execute(_args, exec) {
-        return { summary: await statusText(cwdOf(exec.agent as CommandInvocation['agent'])) }
+        return { summary: await statusText(cwdOf(exec.agent)) }
       },
     }),
   )
@@ -348,7 +354,7 @@ export function apply(ctx: Context, config: Config): void {
       async execute(args, exec) {
         const decision = args.decision === 'approve' ? 'approve' : args.decision === 'reject' ? 'reject' : undefined
         if (decision === undefined) throw new Error('decision 只能是 approve 或 reject')
-        const run = await decideActive(cwdOf(exec.agent as CommandInvocation['agent']), decision, args.comment, '会话')
+        const run = await decideActive(cwdOf(exec.agent), decision, args.comment, '会话')
         const entry = await resolveEntry(run.domain)
         return { summary: describeRun(run, firstLoopOf(entry)) }
       },
@@ -366,10 +372,10 @@ export function apply(ctx: Context, config: Config): void {
       '  /loop resume               宿主重启后接着推进',
       '  /loop cancel               取消线上那件',
     ].join('\n')
-    ;(commandCtx as Context & { commands: CommandFace }).commands.register({
+    commandCtx.commands.register({
       name: 'loop',
       description: '交付Agent：/loop start 启动交付，/loop status 看进度，/loop approve、/loop reject 在闸门上做决定',
-      definitionId: name,
+      definitionId: name as NonNullable<CommandDefinition['definitionId']>,
       input: { hint: '[start|status|approve|reject|resume|cancel] [说明]' },
       handler: async ({ rawInput, agent }) => {
         const [verb = 'status', ...rest] = rawInput.trim().split(/\s+/)

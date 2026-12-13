@@ -6,22 +6,12 @@
  * 这一层是纯函数，不碰宿主。
  */
 import type { DomainBundle, LoadedExpert } from '../loop/domain.ts'
+import type { PresetDefinition } from '../host-faces.ts'
 
-/** preset 的一行插件。宿主没有给这几项发类型声明，按安装包里的写法自己声明形状。 */
-export interface PresetPluginRow {
-  readonly id?: string
-  readonly name: string
-  readonly disabled?: boolean
-  readonly config?: unknown
-  readonly group?: true
-}
+/** 装配的一行插件。类型取自宿主装配注册服务的声明，这里只是起个短名。 */
+export type PresetPluginRow = PresetDefinition['plugins'][number]
 
-export interface PresetDefinition {
-  readonly id: string
-  readonly name?: string
-  readonly description?: string
-  readonly plugins: readonly PresetPluginRow[]
-}
+export type { PresetDefinition }
 
 export interface PresetOptions {
   /** 这位专家选装技能的目录（里面每个子目录是一个技能）。没选任何技能就不传。 */
@@ -43,7 +33,8 @@ export function expertPreset(domain: DomainBundle, expert: LoadedExpert, options
     // 读工作目录里的 AGENTS.md 链：域的规则和专家自己目录下的说明都从这里进来
     { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
     { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', config: { read: true, readImage: true, write: writable, edit: writable, applyPatch: false } },
-    { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search' },
+    // 宿主的内置装配里这一项必填：超过上限的搜索结果不抽样
+    { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } },
   ]
   if (options.skillDir !== undefined) {
     // 只装这位专家选的技能：默认技能根一概不看

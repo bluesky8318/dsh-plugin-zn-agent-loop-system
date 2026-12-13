@@ -11,6 +11,9 @@
         defaultDomain: ''
         # 拉起专家用的子代理后端。
         subagentProvider: spawn
+        # 专家用的模型（提供方和模型 id）。两项都留空，就用 DSH 的默认模型。
+        modelProvider: ''
+        model: ''
         # 单道工序的默认时间预算（分钟），超过按失败处理；loop 定义里可以给单道工序另写。
         stepTimeoutMinutes: 30
         # 宿主重启后，上次被打断的工件要不要自动接着推进。关掉的话在工作台点「接着推进」。
